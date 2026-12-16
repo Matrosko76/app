@@ -25,7 +25,7 @@ type Task = {
   importance: 'Baja' | 'Media' | 'Alta';
   status: 'En proceso' | 'Pendiente' | 'Entregada';
 };
-type Subject = { id: string; name: string; absences: number; total: number };
+type Subject = { id: string; name: string; absences: number; total: number; maxAbsences: number };
 type Tab = 'Calendario' | 'Tareas' | 'Asistencia';
 type ThemeMode = 'light' | 'dark' | 'custom';
 type Palette = { id: string; name: string; accent: string; soft: string; canvas: string };
@@ -149,6 +149,8 @@ function PlannerApp() {
   const [taskModal, setTaskModal] = useState(false);
   const [subjectModal, setSubjectModal] = useState(false);
   const [appearanceModal, setAppearanceModal] = useState(false);
+  const [subjectPickerOpen, setSubjectPickerOpen] = useState(false);
+  const [editingSubject, setEditingSubject] = useState<Subject | null>(null);
   const [title, setTitle] = useState('');
   const [subject, setSubject] = useState('');
   const [due, setDue] = useState(() => {
@@ -159,6 +161,11 @@ function PlannerApp() {
   const [importance, setImportance] = useState<Task['importance']>('Media');
   const [status, setStatus] = useState<Task['status']>('Pendiente');
   const [newSubject, setNewSubject] = useState('');
+  const [newSubjectTotal, setNewSubjectTotal] = useState('');
+  const [newSubjectLimitPercent, setNewSubjectLimitPercent] = useState('');
+  const [editSubjectTotal, setEditSubjectTotal] = useState('');
+  const [editSubjectLimit, setEditSubjectLimit] = useState('');
+  const [subjectFormError, setSubjectFormError] = useState('');
   const [themeMode, setThemeMode] = useState<ThemeMode>('light');
   const [paletteId, setPaletteId] = useState('coral');
 
@@ -185,7 +192,21 @@ function PlannerApp() {
         if (raw && active) {
           const data = JSON.parse(raw);
           setTasks(Array.isArray(data.tasks) ? data.tasks : EMPTY_TASKS);
-          setSubjects(Array.isArray(data.subjects) ? data.subjects : EMPTY_SUBJECTS);
+          setSubjects(Array.isArray(data.subjects)
+            ? data.subjects.map((item: Partial<Subject>) => {
+              const total = Math.max(1, Number(item.total) || 100);
+              const absences = Math.max(0, Number(item.absences) || 0);
+              return {
+                id: item.id || `${Date.now()}-${Math.random()}`,
+                name: item.name || 'Asignatura',
+                total,
+                absences,
+                // Older saved subjects had no limit. Preserve their current data and
+                // use a 20% limit for future absence entries.
+                maxAbsences: Math.max(absences, Number.isFinite(item.maxAbsences) ? Number(item.maxAbsences) : Math.floor(total * 0.2)),
+              };
+            })
+            : EMPTY_SUBJECTS);
           setThemeMode(data.themeMode === 'dark' || data.themeMode === 'custom' ? data.themeMode : 'light');
           setPaletteId(PALETTES.some((item) => item.id === data.paletteId) ? data.paletteId : 'coral');
         }
@@ -214,6 +235,7 @@ function PlannerApp() {
     tomorrow.setDate(tomorrow.getDate() + 1);
     setTitle('');
     setSubject('');
+    setSubjectPickerOpen(false);
     setDue(localIso(tomorrow));
     setImportance('Media');
     setStatus('Pendiente');
@@ -260,16 +282,54 @@ function PlannerApp() {
   };
 
   const addSubject = () => {
-    if (!newSubject.trim()) return;
-    setSubjects((current) => [...current, { id: `${Date.now()}`, name: newSubject.trim(), absences: 0, total: 20 }]);
+    const total = Number(newSubjectTotal);
+    const limitPercent = Number(newSubjectLimitPercent.replace(',', '.'));
+    if (!newSubject.trim() || !Number.isInteger(total) || total < 1 || !newSubjectLimitPercent.trim() || !Number.isFinite(limitPercent) || limitPercent < 0 || limitPercent > 100) {
+      setSubjectFormError('Revisa el nombre, las clases del curso y un porcentaje entre 0 y 100.');
+      return;
+    }
+    const maxAbsences = Math.floor(total * limitPercent / 100);
+    setSubjects((current) => [...current, { id: `${Date.now()}`, name: newSubject.trim(), absences: 0, total, maxAbsences }]);
     setNewSubject('');
+    setNewSubjectTotal('');
+    setNewSubjectLimitPercent('');
+    setSubjectFormError('');
     setSubjectModal(false);
   };
 
   const changeAbsence = (id: string, delta: number) => {
-    setSubjects((current) => current.map((item) => item.id === id
-      ? { ...item, absences: Math.max(0, Math.min(item.total, item.absences + delta)) }
-      : item));
+    const item = subjects.find((entry) => entry.id === id);
+    if (item && delta > 0 && item.absences >= item.maxAbsences) {
+      Alert.alert('Límite alcanzado', `El máximo permitido para ${item.name} es ${item.maxAbsences} ${item.maxAbsences === 1 ? 'falta' : 'faltas'}.`);
+      return;
+    }
+    setSubjects((current) => current.map((entry) => entry.id === id
+      ? { ...entry, absences: Math.max(0, Math.min(entry.maxAbsences, entry.absences + delta)) }
+      : entry));
+  };
+
+  const beginEditSubject = (item: Subject) => {
+    setEditingSubject(item);
+    setEditSubjectTotal(String(item.total));
+    setEditSubjectLimit(String(item.maxAbsences));
+    setSubjectFormError('');
+  };
+
+  const saveSubjectEdits = () => {
+    if (!editingSubject) return;
+    const total = Number(editSubjectTotal);
+    const maxAbsences = Number(editSubjectLimit);
+    if (!Number.isInteger(total) || total < 1 || !Number.isInteger(maxAbsences) || maxAbsences < 0 || maxAbsences > total) {
+      setSubjectFormError('El máximo de faltas debe ser un número entre 0 y el total de clases.');
+      return;
+    }
+    if (editingSubject.absences > maxAbsences || editingSubject.absences > total) {
+      setSubjectFormError(`Ya tienes ${editingSubject.absences} faltas. Réstalas antes de bajar el total de clases o el máximo permitido.`);
+      return;
+    }
+    setSubjects((current) => current.map((item) => item.id === editingSubject.id ? { ...item, total, maxAbsences } : item));
+    setEditingSubject(null);
+    setSubjectFormError('');
   };
 
   const markDone = (task: Task) => Alert.alert('Marcar como entregada', `¿Has entregado «${task.title}»?`, [
@@ -403,44 +463,45 @@ function PlannerApp() {
           <Text style={styles.muted}>presentes en total</Text>
         </View>
       </View>
-      <Pressable style={styles.addSubject} onPress={() => setSubjectModal(true)}>
+      <Pressable style={styles.addSubject} onPress={() => { setSubjectFormError(''); setSubjectModal(true); }}>
         <Text style={styles.addSubjectText}>＋  Añadir asignatura</Text>
       </Pressable>
       {subjects.length === 0 && <Text style={styles.empty}>Añade tu primera asignatura para empezar a contar las faltas.</Text>}
       {subjects.map((item) => {
         const rate = item.total ? Math.round(item.absences / item.total * 100) : 0;
-        const progressColor = rate > 20 ? theme.red : rate > 10 ? theme.yellow : theme.green;
+        const limitProgress = item.maxAbsences ? item.absences / item.maxAbsences : 0;
+        const progressColor = limitProgress >= 1 ? theme.red : limitProgress >= 0.75 ? theme.yellow : theme.green;
         return (
           <View key={item.id} style={styles.subjectCard}>
             <View style={styles.row}>
               <View>
                 <Text style={styles.subjectName}>{item.name}</Text>
-                <Text style={styles.subjectMeta}>{item.absences} faltas de {item.total} clases</Text>
+                <Text style={styles.subjectMeta}>{item.total} clases · máximo {item.maxAbsences} faltas</Text>
               </View>
-              <Pressable onPress={() => Alert.alert('Quitar asignatura', `¿Quieres quitar ${item.name}?`, [
-                { text: 'Cancelar', style: 'cancel' },
-                { text: 'Quitar', style: 'destructive', onPress: () => setSubjects((current) => current.filter((entry) => entry.id !== item.id)) },
-              ])}>
-                <Text style={styles.remove}>×</Text>
-              </Pressable>
+              <View style={styles.subjectActions}>
+                <Pressable onPress={() => beginEditSubject(item)} style={styles.editSubjectButton}><Text style={styles.editSubjectText}>Editar</Text></Pressable>
+                <Pressable onPress={() => Alert.alert('Quitar asignatura', `¿Quieres quitar ${item.name}?`, [
+                  { text: 'Cancelar', style: 'cancel' },
+                  { text: 'Quitar', style: 'destructive', onPress: () => setSubjects((current) => current.filter((entry) => entry.id !== item.id)) },
+                ])}>
+                  <Text style={styles.remove}>×</Text>
+                </Pressable>
+              </View>
             </View>
-            <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${rate}%`, backgroundColor: progressColor }]} /></View>
+            <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${Math.min(rate, 100)}%`, backgroundColor: progressColor }]} /></View>
             <View style={styles.row}>
-              <Text style={styles.subjectMeta}>Clases totales</Text>
-              <View style={styles.counter}>
-                <Pressable onPress={() => setSubjects((current) => current.map((entry) => entry.id === item.id ? { ...entry, total: Math.max(entry.absences, entry.total - 1) } : entry))} style={styles.counterButton}><Text style={styles.counterLabel}>−</Text></Pressable>
-                <Text style={styles.counterValue}>{item.total}</Text>
-                <Pressable onPress={() => setSubjects((current) => current.map((entry) => entry.id === item.id ? { ...entry, total: entry.total + 1 } : entry))} style={styles.counterButton}><Text style={styles.counterLabel}>＋</Text></Pressable>
-              </View>
+              <Text style={styles.subjectMeta}>Faltas · {item.absences}/{item.maxAbsences} del máximo</Text>
+              <Text style={[styles.subjectMeta, styles.absencePercent, { color: progressColor }]}>{rate}% de las clases</Text>
             </View>
             <View style={[styles.row, styles.counterRow]}>
-              <Text style={styles.subjectMeta}>Faltas · {rate}%</Text>
+              <Text style={styles.subjectMeta}>Faltas acumuladas</Text>
               <View style={styles.counter}>
                 <Pressable onPress={() => changeAbsence(item.id, -1)} style={styles.counterButton}><Text style={styles.counterLabel}>−</Text></Pressable>
                 <Text style={styles.counterValue}>{item.absences}</Text>
-                <Pressable onPress={() => changeAbsence(item.id, 1)} style={styles.counterButton}><Text style={styles.counterLabel}>＋</Text></Pressable>
+                <Pressable disabled={item.absences >= item.maxAbsences} onPress={() => changeAbsence(item.id, 1)} style={[styles.counterButton, item.absences >= item.maxAbsences && styles.disabledCounter]}><Text style={styles.counterLabel}>＋</Text></Pressable>
               </View>
             </View>
+            {item.absences >= item.maxAbsences && <Text style={styles.limitReached}>Has alcanzado el máximo permitido.</Text>}
           </View>
         );
       })}
@@ -459,7 +520,25 @@ function PlannerApp() {
             <Text style={styles.label}>¿Qué tienes que hacer?</Text>
             <TextInput style={styles.input} placeholder="Ej. Preparar exposición" placeholderTextColor={theme.muted} value={title} onChangeText={setTitle} />
             <Text style={styles.label}>Asignatura</Text>
-            <TextInput style={styles.input} placeholder="Ej. Biología" placeholderTextColor={theme.muted} value={subject} onChangeText={setSubject} />
+            <Pressable style={styles.pickerButton} onPress={() => setSubjectPickerOpen((open) => !open)}>
+              <Text style={[styles.pickerText, !subject && styles.pickerPlaceholder]}>{subject || 'Selecciona una asignatura'}</Text>
+              <Text style={styles.pickerChevron}>{subjectPickerOpen ? '⌃' : '⌄'}</Text>
+            </Pressable>
+            {subjectPickerOpen && (
+              <ScrollView style={styles.dropdown} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                {subjects.map((item) => (
+                  <Pressable key={item.id} style={styles.dropdownOption} onPress={() => { setSubject(item.name); setSubjectPickerOpen(false); }}>
+                    <Text style={styles.choiceText}>{item.name}</Text>
+                    {subject === item.name && <Text style={[styles.paletteCheck, { color: theme.accent }]}>✓</Text>}
+                  </Pressable>
+                ))}
+                <Pressable style={styles.dropdownOption} onPress={() => { setSubject('General'); setSubjectPickerOpen(false); }}>
+                  <Text style={styles.choiceText}>Sin asignatura · General</Text>
+                  {subject === 'General' && <Text style={[styles.paletteCheck, { color: theme.accent }]}>✓</Text>}
+                </Pressable>
+                {subjects.length === 0 && <Text style={styles.dropdownHint}>Añade tus asignaturas desde la pestaña Asistencia.</Text>}
+              </ScrollView>
+            )}
             <Text style={styles.label}>Fecha de entrega · AAAA-MM-DD</Text>
             <TextInput style={styles.input} value={due} onChangeText={setDue} placeholder="2026-06-30" placeholderTextColor={theme.muted} />
             <Text style={styles.label}>Importancia</Text>
@@ -489,17 +568,49 @@ function PlannerApp() {
   );
 
   const renderSubjectModal = () => (
-    <Modal visible={subjectModal} transparent animationType="slide" onRequestClose={() => setSubjectModal(false)}>
+    <Modal visible={subjectModal} transparent animationType="slide" onRequestClose={() => { setSubjectModal(false); setSubjectFormError(''); }}>
       <View style={styles.modalShade}>
         <View style={styles.modalCard}>
           <View style={styles.modalTop}>
             <Text style={styles.modalTitle}>Nueva asignatura</Text>
-            <Pressable onPress={() => setSubjectModal(false)}><Text style={styles.remove}>×</Text></Pressable>
+            <Pressable onPress={() => { setSubjectModal(false); setSubjectFormError(''); }}><Text style={styles.remove}>×</Text></Pressable>
           </View>
           <Text style={styles.label}>Nombre de la asignatura</Text>
           <TextInput style={styles.input} value={newSubject} onChangeText={setNewSubject} placeholder="Ej. Física" placeholderTextColor={theme.muted} />
-          <Text style={styles.label}>Empezaremos con un total de 20 clases. Puedes ajustar las faltas con los botones.</Text>
+          <Text style={styles.label}>Clases durante el curso</Text>
+          <TextInput style={styles.input} value={newSubjectTotal} onChangeText={setNewSubjectTotal} keyboardType="number-pad" placeholder="Ej. 100" placeholderTextColor={theme.muted} />
+          <Text style={styles.label}>Porcentaje máximo de faltas permitido</Text>
+          <TextInput style={styles.input} value={newSubjectLimitPercent} onChangeText={setNewSubjectLimitPercent} keyboardType="decimal-pad" placeholder="Ej. 20" placeholderTextColor={theme.muted} />
+          <Text style={styles.formHint}>
+            Máximo: {Number.isInteger(Number(newSubjectTotal)) && Number(newSubjectTotal) > 0 && newSubjectLimitPercent.trim().length > 0 && Number.isFinite(Number(newSubjectLimitPercent.replace(',', '.')))
+              ? Math.floor(Number(newSubjectTotal) * Number(newSubjectLimitPercent.replace(',', '.')) / 100)
+              : '—'} faltas
+          </Text>
+          {!!subjectFormError && <Text style={styles.formError}>{subjectFormError}</Text>}
           <Pressable style={styles.saveButton} onPress={addSubject}><Text style={styles.saveText}>Añadir asignatura</Text></Pressable>
+        </View>
+      </View>
+    </Modal>
+  );
+
+  const renderEditSubjectModal = () => (
+    <Modal visible={!!editingSubject} transparent animationType="slide" onRequestClose={() => { setEditingSubject(null); setSubjectFormError(''); }}>
+      <View style={styles.modalShade}>
+        <View style={styles.modalCard}>
+          <View style={styles.modalTop}>
+            <View>
+              <Text style={styles.modalTitle}>Editar asignatura</Text>
+              <Text style={styles.muted}>{editingSubject?.name}</Text>
+            </View>
+            <Pressable onPress={() => { setEditingSubject(null); setSubjectFormError(''); }}><Text style={styles.remove}>×</Text></Pressable>
+          </View>
+          <Text style={styles.label}>Clases durante el curso</Text>
+          <TextInput style={styles.input} value={editSubjectTotal} onChangeText={setEditSubjectTotal} keyboardType="number-pad" />
+          <Text style={styles.label}>Máximo de faltas permitidas</Text>
+          <TextInput style={styles.input} value={editSubjectLimit} onChangeText={setEditSubjectLimit} keyboardType="number-pad" />
+          <Text style={styles.formHint}>Faltas registradas: {editingSubject?.absences ?? 0}</Text>
+          {!!subjectFormError && <Text style={styles.formError}>{subjectFormError}</Text>}
+          <Pressable style={styles.saveButton} onPress={saveSubjectEdits}><Text style={styles.saveText}>Guardar cambios</Text></Pressable>
         </View>
       </View>
     </Modal>
@@ -586,6 +697,7 @@ function PlannerApp() {
       </View>
       {renderTaskModal()}
       {renderSubjectModal()}
+      {renderEditSubjectModal()}
       {renderAppearanceModal()}
     </SafeAreaView>
   );
@@ -652,6 +764,10 @@ const createStyles = (theme: Theme) => StyleSheet.create({
   subjectCard: { backgroundColor: theme.surface, borderRadius: 19, padding: 16, marginBottom: 11 },
   subjectName: { fontSize: 15, fontWeight: '800', color: theme.text },
   subjectMeta: { fontSize: 10, color: theme.muted, marginTop: 5 },
+  absencePercent: { textAlign: 'right' },
+  subjectActions: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  editSubjectButton: { backgroundColor: theme.surfaceAlt, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 6 },
+  editSubjectText: { color: theme.accent, fontSize: 10, fontWeight: '800' },
   remove: { fontSize: 24, color: theme.muted, paddingHorizontal: 4 },
   progressTrack: { height: 8, borderRadius: 8, backgroundColor: theme.border, marginTop: 17, marginBottom: 9, overflow: 'hidden' },
   progressFill: { height: 8, borderRadius: 8 },
@@ -660,6 +776,8 @@ const createStyles = (theme: Theme) => StyleSheet.create({
   counterLabel: { fontSize: 16, color: theme.text },
   counterValue: { fontSize: 12, fontWeight: '700', color: theme.text, minWidth: 17, textAlign: 'center' },
   counterRow: { marginTop: 8 },
+  limitReached: { color: theme.red, fontSize: 10, fontWeight: '700', marginTop: 8 },
+  disabledCounter: { opacity: 0.4 },
   bottomDock: { backgroundColor: theme.surface, paddingHorizontal: 18, paddingTop: 10, borderTopWidth: 1, borderColor: theme.border },
   addTaskButton: { height: 44, borderRadius: 14, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center' },
   addTaskButtonText: { color: '#ffffff', fontSize: 13, fontWeight: '800' },
@@ -675,12 +793,21 @@ const createStyles = (theme: Theme) => StyleSheet.create({
   modalTitle: { fontSize: 21, fontWeight: '900', color: theme.text },
   label: { fontSize: 11, fontWeight: '700', color: theme.muted, marginTop: 10, marginBottom: 6 },
   input: { backgroundColor: theme.surface, borderRadius: 12, paddingHorizontal: 13, paddingVertical: 11, fontSize: 13, color: theme.text, borderWidth: 1, borderColor: theme.border },
+  pickerButton: { minHeight: 44, backgroundColor: theme.surface, borderRadius: 12, paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: 1, borderColor: theme.border },
+  pickerText: { color: theme.text, fontSize: 13 },
+  pickerPlaceholder: { color: theme.muted },
+  pickerChevron: { color: theme.muted, fontSize: 18 },
+  dropdown: { marginTop: 5, maxHeight: 170, borderRadius: 12, backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.border, overflow: 'hidden' },
+  dropdownOption: { minHeight: 42, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: 1, borderColor: theme.border },
+  dropdownHint: { fontSize: 11, color: theme.muted, padding: 11 },
   choiceRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 2 },
   choice: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, paddingVertical: 9, borderRadius: 11, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface },
   choiceText: { fontSize: 11, color: theme.text },
   selectedChoice: { borderColor: theme.accent, backgroundColor: theme.accentSoft },
   saveButton: { backgroundColor: theme.accent, borderRadius: 14, alignItems: 'center', padding: 14, marginTop: 22 },
   saveText: { color: '#ffffff', fontSize: 13, fontWeight: '800' },
+  formHint: { color: theme.muted, fontSize: 11, marginTop: 8 },
+  formError: { color: theme.red, fontSize: 11, marginTop: 8 },
   appearanceShade: { justifyContent: 'center', paddingHorizontal: 20 },
   appearanceCard: { backgroundColor: theme.bg, borderRadius: 24, padding: 20 },
   modeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
